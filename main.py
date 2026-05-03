@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import argparse
 import subprocess
-from typing import Any
+from pathlib import Path
+from typing import Any, Literal
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -18,7 +19,7 @@ from gymnasium import Env, spaces
 
 import aerodynamics
 import geometry
-from surrogate_model import AirfoilEfficiencyMLP
+from surrogate_model import AirfoilEfficiencyMLP, save_checkpoint
 
 
 def plot_geometry_standardizer(
@@ -104,12 +105,18 @@ def plot_airfoil_overlay(
     )
 
 
+RewardSource = Literal["mock", "surrogate"]
+
+
 class DroneWingDesignEnv(Env):
     """
     RL environment: the agent adjusts 10 Y-handles (5 upper TE→LE, 5 lower LE→TE).
 
     A cubic spline produces a closed contour; ``geometry.standardized_y_input``
-    yields 100 Y values fed to the surrogate for reward = CL/CD (efficiency).
+    yields 100 Y values. Reward uses either:
+
+    - **mock** — ``aerodynamics.mock_cl_cd_from_y100`` (no XFOIL; toy physics for dev), or
+    - **surrogate** — PyTorch MLP on those 100 Ys (train on XFOIL or mock labels first).
     """
 
     metadata = {"render_modes": []}
@@ -121,8 +128,10 @@ class DroneWingDesignEnv(Env):
         y_scale: float = 0.15,
         max_episode_steps: int = 50,
         device: str = "cpu",
+        reward_source: RewardSource = "mock",
     ) -> None:
         super().__init__()
+        self.reward_source: RewardSource = reward_source
         self.surrogate = surrogate.to(device)
         self.device = torch.device(device)
         self.y_scale = float(y_scale)
@@ -161,16 +170,24 @@ class DroneWingDesignEnv(Env):
 
         x_poly, y_poly = geometry.airfoil_from_control_points(self._y, n_surface=120)
         y100 = geometry.standardized_y_input(x_poly, y_poly, n=100)
-        with torch.no_grad():
-            t = torch.from_numpy(y100.astype(np.float32)).view(1, -1).to(self.device)
-            pred = self.surrogate(t).cpu().numpy().ravel()
-        cl, cd = float(pred[0]), float(pred[1])
+        if self.reward_source == "mock":
+            cl, cd = aerodynamics.mock_cl_cd_from_y100(y100)
+        else:
+            with torch.no_grad():
+                t = torch.from_numpy(y100.astype(np.float32)).view(1, -1).to(self.device)
+                pred = self.surrogate(t).cpu().numpy().ravel()
+            cl, cd = float(pred[0]), float(pred[1])
         eff = cl / (cd + 1e-6)
         reward = float(eff)
 
         terminated = False
         truncated = self._step_count >= self._max_episode_steps
-        info = {"CL": cl, "CD": cd, "CL_CD": eff}
+        info = {
+            "CL": cl,
+            "CD": cd,
+            "CL_CD": eff,
+            "reward_source": self.reward_source,
+        }
         return self._get_obs(), reward, terminated, truncated, info
 
 
@@ -202,15 +219,102 @@ def cmd_visualize(args: argparse.Namespace) -> None:
 def cmd_demo_env(args: argparse.Namespace) -> None:
     model = AirfoilEfficiencyMLP().to(args.device)
     model.eval()
-    env = DroneWingDesignEnv(model, device=args.device)
+    rs: RewardSource = "mock" if args.reward == "mock" else "surrogate"
+    env = DroneWingDesignEnv(model, device=args.device, reward_source=rs)
     env.reset(seed=args.seed)
     for _ in range(5):
         a = env.action_space.sample()
         _, r, _, _, info = env.step(a)
         print(
-            f"reward={r:.4f} CL={info['CL']:.4f} CD={info['CD']:.6f} CL/CD={info['CL_CD']:.2f}"
+            f"[{info['reward_source']}] reward={r:.4f} CL={info['CL']:.4f} "
+            f"CD={info['CD']:.6f} CL/CD={info['CL_CD']:.2f}"
         )
-    print("(Untrained surrogate: values are not physical.)")
+    if rs == "surrogate":
+        print("(Surrogate mode: train the net on XFOIL or `train-mock` labels for sensible CL/CD.)")
+    else:
+        print("(Mock mode: toy CL/CD from geometry—no XFOIL required.)")
+
+
+def cmd_train_mock(args: argparse.Namespace) -> None:
+    """Fit the surrogate MLP to ``mock_cl_cd_from_y100`` so surrogate RL matches mock signal."""
+    import torch.nn.functional as F
+    import torch.optim as optim
+
+    xb, yb = geometry.load_ag35_baseline()
+    y_ref = geometry.standardized_y_input(xb, yb, n=100)
+    model = AirfoilEfficiencyMLP().to(args.device)
+    model.train()
+    opt = optim.Adam(model.parameters(), lr=args.lr)
+
+    for epoch in range(args.epochs):
+        losses = []
+        for _ in range(args.steps_per_epoch):
+            noise = np.random.randn(args.batch, 100) * args.noise
+            y_batch = np.clip(y_ref + noise, -0.35, 0.35).astype(np.float32)
+            tgt = np.array(
+                [aerodynamics.mock_cl_cd_from_y100(y_batch[i]) for i in range(args.batch)],
+                dtype=np.float32,
+            )
+            x_t = torch.from_numpy(y_batch).to(args.device)
+            y_t = torch.from_numpy(tgt).to(args.device)
+            pred = model(x_t)
+            loss = F.mse_loss(pred, y_t)
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+            losses.append(float(loss.detach().cpu()))
+        if (epoch + 1) % max(1, args.epochs // 5) == 0 or epoch == 0:
+            print(f"epoch {epoch + 1}/{args.epochs}  mse_loss={np.mean(losses):.6f}")
+
+    save_checkpoint(model, args.out)
+    print(f"Saved mock-trained surrogate to {args.out}")
+
+
+def cmd_build_y100(args: argparse.Namespace) -> None:
+    """Stack standardized y100 from all data/*.dat into one .npz (no downloads)."""
+    import uiuc_dataset as ud
+
+    data_dir = Path(args.data_dir).resolve() if args.data_dir else None
+    y, nms = ud.build_y100_array_from_data_dir(data_dir)
+    outp = Path(args.out).resolve()
+    ud.save_y100_npz(outp, y, nms)
+    print(f"Wrote y100 shape {y.shape} ({len(nms)} airfoils) -> {outp}")
+
+
+def cmd_fetch_uiuc(args: argparse.Namespace) -> None:
+    """Download many Selig .dat files from the UIUC coord folder; optional y100 .npz."""
+    import uiuc_dataset as ud
+
+    text = ud.load_coord_database_html(args.source, timeout=args.timeout)
+    names = ud.extract_dat_filenames(text)
+    if args.prefix:
+        names = [n for n in names if n.lower().startswith(args.prefix.lower())]
+    if args.contains:
+        sub = args.contains.lower()
+        names = [n for n in names if sub in n.lower()]
+    data_dir = Path(args.data_dir).resolve() if args.data_dir else None
+    n_req = len(names) if args.max is None else min(len(names), int(args.max))
+    stats = ud.fetch_uiuc_coord_files(
+        names,
+        dest_dir=data_dir,
+        delay_sec=args.delay,
+        skip_existing=not args.no_skip_existing,
+        max_files=args.max,
+    )
+    print(
+        f"UIUC fetch: ok={stats['ok']} skipped={stats['skipped']} "
+        f"failed={len(stats['failed'])} (attempted up to {n_req} files)"
+    )
+    for f in stats["failed"][:25]:
+        print("  FAIL", f)
+    if len(stats["failed"]) > 25:
+        print(f"  ... and {len(stats['failed']) - 25} more failures")
+
+    if args.export_y100:
+        y, nms = ud.build_y100_array_from_data_dir(data_dir)
+        outp = Path(args.export_y100).resolve()
+        ud.save_y100_npz(outp, y, nms)
+        print(f"Wrote y100 shape {y.shape} ({len(nms)} airfoils) -> {outp}")
 
 
 def cmd_xfoil(args: argparse.Namespace) -> None:
@@ -256,7 +360,96 @@ def build_parser() -> argparse.ArgumentParser:
     d = sub.add_parser("demo-rl", help="Random steps on design env (smoke test)")
     d.add_argument("--seed", type=int, default=0)
     d.add_argument("--device", default="cpu")
+    d.add_argument(
+        "--reward",
+        choices=("mock", "surrogate"),
+        default="mock",
+        help="mock = toy CL/CD without XFOIL; surrogate = neural net on y100",
+    )
     d.set_defaults(func=cmd_demo_env)
+
+    t = sub.add_parser(
+        "train-mock",
+        help="Train surrogate MSE against mock_cl_cd (no XFOIL); then use demo-rl --reward surrogate",
+    )
+    t.add_argument("--device", default="cpu")
+    t.add_argument("--epochs", type=int, default=80)
+    t.add_argument("--batch", type=int, default=128)
+    t.add_argument("--steps-per-epoch", type=int, default=16, dest="steps_per_epoch")
+    t.add_argument("--noise", type=float, default=0.02, help="Gaussian noise std on AG35 y100")
+    t.add_argument("--lr", type=float, default=1e-3)
+    t.add_argument(
+        "--out",
+        default="checkpoints/mock_surrogate.pt",
+        help="Where to save the trained checkpoint",
+    )
+    t.set_defaults(func=cmd_train_mock)
+
+    f = sub.add_parser(
+        "fetch-uiuc",
+        help="Parse coord_database page and bulk-download .dat into data/ (optional y100 .npz)",
+    )
+    f.add_argument(
+        "--source",
+        default=geometry.SELIG_COORD_DATABASE_PAGE,
+        help="URL or local path to coord_database.html (see UIUC Airfoil Coordinates Database)",
+    )
+    f.add_argument(
+        "--data-dir",
+        default=None,
+        help="Destination for .dat files (default: project data/)",
+    )
+    f.add_argument(
+        "--max",
+        type=int,
+        default=None,
+        help="Cap number of downloads (default: no cap)",
+    )
+    f.add_argument("--delay", type=float, default=0.15, help="Seconds between HTTP requests")
+    f.add_argument(
+        "--timeout",
+        type=float,
+        default=90.0,
+        help="Timeout seconds when reading --source URL",
+    )
+    f.add_argument(
+        "--no-skip-existing",
+        action="store_true",
+        help="Re-download even if data/<name>.dat already exists",
+    )
+    f.add_argument(
+        "--prefix",
+        default=None,
+        help="Only names starting with this prefix, e.g. ag",
+    )
+    f.add_argument(
+        "--contains",
+        default=None,
+        help="Only names containing this substring (case-insensitive)",
+    )
+    f.add_argument(
+        "--export-y100",
+        default=None,
+        metavar="PATH",
+        help="After downloads, save stacked standardized y (N,100) + names to this .npz",
+    )
+    f.set_defaults(func=cmd_fetch_uiuc)
+
+    b = sub.add_parser(
+        "build-y100",
+        help="Build datasets/<name>.npz from existing data/*.dat (no network)",
+    )
+    b.add_argument(
+        "--data-dir",
+        default=None,
+        help="Folder containing Selig .dat files (default: project data/)",
+    )
+    b.add_argument(
+        "--out",
+        default="datasets/uiuc_y100.npz",
+        help="Output .npz path (arrays: y100, names)",
+    )
+    b.set_defaults(func=cmd_build_y100)
 
     x = sub.add_parser("xfoil", help="Validate with XFOIL (Re, alpha from flags)")
     x.add_argument("--airfoil", default="ag35")

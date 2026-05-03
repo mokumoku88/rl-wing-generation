@@ -28,12 +28,20 @@ def test_control_handles_from_ag35_spline_finite() -> None:
     assert np.isfinite(xs).all() and np.isfinite(ys).all()
 
 
+def test_mock_cl_cd_finite() -> None:
+    import aerodynamics
+
+    y = np.zeros(100, dtype=np.float64)
+    cl, cd = aerodynamics.mock_cl_cd_from_y100(y)
+    assert np.isfinite(cl) and np.isfinite(cd) and cd > 0
+
+
 def test_drone_wing_env_step() -> None:
     from main import DroneWingDesignEnv
 
     m = AirfoilEfficiencyMLP()
     m.eval()
-    env = DroneWingDesignEnv(m, device="cpu")
+    env = DroneWingDesignEnv(m, device="cpu", reward_source="mock")
     obs, _ = env.reset(seed=0)
     assert obs.shape == (10,)
     obs2, reward, term, trunc, info = env.step(np.zeros(10, dtype=np.float32))

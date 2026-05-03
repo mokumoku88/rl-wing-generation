@@ -17,7 +17,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Tuple
-from urllib.request import urlretrieve
+from urllib.request import Request, urlopen
 
 import numpy as np
 from scipy.interpolate import CubicSpline
@@ -51,11 +51,20 @@ def selig_dat_url(basename: str) -> str:
     return SELIG_COORD_FILE_TEMPLATE.format(basename=b)
 
 
-def fetch_selig_dat(basename: str, dest_dir: Path | None = None) -> Path:
+def fetch_selig_dat(
+    basename: str,
+    dest_dir: Path | None = None,
+    *,
+    skip_existing: bool = False,
+    timeout_sec: float = 60.0,
+) -> Path:
     """
     Download an airfoil coordinate file from the UIUC site into `data/`.
 
     Example: ``fetch_selig_dat("ag35")`` -> ``data/ag35.dat``
+
+    If ``skip_existing`` is True and the file already exists, returns without
+    downloading again.
     """
     dest_dir = dest_dir or Path(__file__).resolve().parent / "data"
     dest_dir.mkdir(parents=True, exist_ok=True)
@@ -63,7 +72,17 @@ def fetch_selig_dat(basename: str, dest_dir: Path | None = None) -> Path:
     if not name.lower().endswith(".dat"):
         name = f"{name}.dat"
     out = dest_dir / name.lower()
-    urlretrieve(selig_dat_url(name), out)
+    if skip_existing and out.is_file():
+        return out
+    url = selig_dat_url(name)
+    req = Request(
+        url,
+        headers={
+            "User-Agent": "rl-wing-geometry/1.0 (educational; UIUC Selig coord per https://m-selig.ae.illinois.edu/ads/coord_database.html)"
+        },
+    )
+    with urlopen(req, timeout=timeout_sec) as resp:
+        out.write_bytes(resp.read())
     return out
 
 

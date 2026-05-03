@@ -120,3 +120,30 @@ def run_xfoil_single_point(
             "Ensure XFOIL is installed and the airfoil is valid.\n" + out[-3000:]
         )
     return float(m_cl.group(1)), float(m_cd.group(1)), out
+
+
+def mock_cl_cd_from_y100(y100: np.ndarray) -> Tuple[float, float]:
+    """
+    **Development-only** lift/drag when XFOIL is unavailable.
+
+    Maps the 100 standardized ``y`` samples (50 upper TE→LE, 50 lower LE→TE) to
+    smooth, finite ``(CL, CD)`` so geometry → RL → optimization can run end-to-end.
+    **Not physical**—replace with XFOIL (or tunnel) labels for real work.
+
+    Uses rough camber/thickness proxies by pairing upper/lower indices (acceptable
+    only as a toy signal for coding the pipeline).
+    """
+    y = np.asarray(y100, dtype=np.float64).ravel()
+    if y.size != 100:
+        raise ValueError(f"mock_cl_cd_from_y100 expects 100 values, got {y.size}")
+    yu, yl = y[:50], y[50:]
+    yl_pair = yl[::-1]
+    cam = float(np.mean(0.5 * (yu + yl_pair)))
+    thick = float(np.mean(np.abs(yu - yl_pair)))
+    d2 = np.diff(y, n=2)
+    curv_pen = float(np.mean(d2 * d2)) if d2.size else 0.0
+
+    cl = 0.35 + 2.2 * np.tanh(4.0 * cam) - 0.12 * thick - 0.0008 * curv_pen
+    cd = 0.012 + 0.45 * (thick**2) + 0.00003 * float(np.var(y)) + 1.5e-5 * curv_pen
+    cd = max(cd, 5e-5)
+    return float(cl), float(cd)
