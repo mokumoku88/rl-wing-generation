@@ -1,0 +1,278 @@
+"""
+Drone wing optimization entry: RL design env, visualization, optional XFOIL check.
+
+Airfoil coordinates follow the UIUC Selig standard described at:
+https://m-selig.ae.illinois.edu/ads/coord_database.html
+"""
+
+from __future__ import annotations
+
+import argparse
+import subprocess
+from typing import Any
+
+import matplotlib.pyplot as plt
+import numpy as np
+import torch
+from gymnasium import Env, spaces
+
+import aerodynamics
+import geometry
+from surrogate_model import AirfoilEfficiencyMLP
+
+
+def plot_geometry_standardizer(
+    x_poly: np.ndarray,
+    y_poly: np.ndarray,
+    x_std100: np.ndarray,
+    y_std100: np.ndarray,
+    x_control_spline: np.ndarray | None = None,
+    y_control_spline: np.ndarray | None = None,
+    title: str | None = None,
+    save_path: str | None = None,
+) -> None:
+    """
+    Visual explainer for ``geometry``: original polyline vs 100 cosine‑LE samples
+    (``CubicSpline`` resample), optionally vs the 10‑handle design spline.
+    """
+    _, ax = plt.subplots(figsize=(10, 4.5))
+    ax.plot(
+        x_poly,
+        y_poly,
+        "ko",
+        markersize=3.5,
+        markeredgewidth=0.6,
+        label="Input polyline (Selig file, reordered TE→top→LE→bottom→TE)",
+    )
+    ax.plot(
+        x_std100,
+        y_std100,
+        "g-",
+        linewidth=1.0,
+        alpha=0.45,
+        label="Path through 100 cosine‑LE stations",
+    )
+    ax.plot(
+        x_std100,
+        y_std100,
+        "g^",
+        markersize=5.5,
+        alpha=0.9,
+        label="100 standardized points (surrogate input sampling)",
+    )
+    if x_control_spline is not None and y_control_spline is not None:
+        ax.plot(
+            x_control_spline,
+            y_control_spline,
+            "r-",
+            linewidth=1.6,
+            alpha=0.95,
+            label="10 control handles → cubic splines (RL designer)",
+        )
+    ax.set_aspect("equal", adjustable="box")
+    ax.grid(True, alpha=0.3)
+    ax.set_xlabel("x/c")
+    ax.set_ylabel("y/c")
+    ax.set_title(
+        title
+        or "Geometry: original coordinates vs code-generated samples"
+    )
+    ax.legend(loc="best", fontsize=8)
+    plt.tight_layout()
+    if save_path:
+        plt.savefig(save_path, dpi=150)
+    plt.show()
+
+
+def plot_airfoil_overlay(
+    x_orig: np.ndarray,
+    y_orig: np.ndarray,
+    x_spline: np.ndarray,
+    y_spline: np.ndarray,
+    title: str = "Original vs spline-generated airfoil",
+    save_path: str | None = None,
+) -> None:
+    """Legacy overlay: raw polyline vs one spline curve (used by older scripts)."""
+    plot_geometry_standardizer(
+        x_orig,
+        y_orig,
+        *geometry.standardized_xy(x_orig, y_orig, n=100),
+        x_control_spline=x_spline,
+        y_control_spline=y_spline,
+        title=title,
+        save_path=save_path,
+    )
+
+
+class DroneWingDesignEnv(Env):
+    """
+    RL environment: the agent adjusts 10 Y-handles (5 upper TE→LE, 5 lower LE→TE).
+
+    A cubic spline produces a closed contour; ``geometry.standardized_y_input``
+    yields 100 Y values fed to the surrogate for reward = CL/CD (efficiency).
+    """
+
+    metadata = {"render_modes": []}
+
+    def __init__(
+        self,
+        surrogate: AirfoilEfficiencyMLP,
+        initial_y_controls: np.ndarray | None = None,
+        y_scale: float = 0.15,
+        max_episode_steps: int = 50,
+        device: str = "cpu",
+    ) -> None:
+        super().__init__()
+        self.surrogate = surrogate.to(device)
+        self.device = torch.device(device)
+        self.y_scale = float(y_scale)
+        self._max_episode_steps = int(max_episode_steps)
+        self._step_count = 0
+
+        if initial_y_controls is None:
+            x0, y0 = geometry.load_ag35_baseline()
+            initial_y_controls = geometry.control_y_from_selig_airfoil(x0, y0, n_cp=10)
+        self._y_center = np.asarray(initial_y_controls, dtype=np.float64).copy()
+        self._y = self._y_center.copy()
+
+        self.action_space = spaces.Box(low=-1.0, high=1.0, shape=(10,), dtype=np.float32)
+        self.observation_space = spaces.Box(
+            low=-5.0, high=5.0, shape=(10,), dtype=np.float32
+        )
+
+    def _get_obs(self) -> np.ndarray:
+        return ((self._y - self._y_center) / self.y_scale).astype(np.float32)
+
+    def reset(
+        self,
+        *,
+        seed: int | None = None,
+        options: dict[str, Any] | None = None,
+    ) -> tuple[np.ndarray, dict[str, Any]]:
+        super().reset(seed=seed)
+        self._y = self._y_center.copy()
+        self._step_count = 0
+        return self._get_obs(), {}
+
+    def step(self, action: np.ndarray) -> tuple[np.ndarray, float, bool, bool, dict[str, Any]]:
+        self._step_count += 1
+        a = np.asarray(action, dtype=np.float64).ravel()
+        self._y = self._y + a * (0.05 * self.y_scale)
+
+        x_poly, y_poly = geometry.airfoil_from_control_points(self._y, n_surface=120)
+        y100 = geometry.standardized_y_input(x_poly, y_poly, n=100)
+        with torch.no_grad():
+            t = torch.from_numpy(y100.astype(np.float32)).view(1, -1).to(self.device)
+            pred = self.surrogate(t).cpu().numpy().ravel()
+        cl, cd = float(pred[0]), float(pred[1])
+        eff = cl / (cd + 1e-6)
+        reward = float(eff)
+
+        terminated = False
+        truncated = self._step_count >= self._max_episode_steps
+        info = {"CL": cl, "CD": cd, "CL_CD": eff}
+        return self._get_obs(), reward, terminated, truncated, info
+
+
+def cmd_visualize(args: argparse.Namespace) -> None:
+    path = geometry.selig_dat_path(args.airfoil)
+    name, x, y = geometry.read_selig_dat_file(path)
+    poly = geometry.reorder_to_te_top_le_bottom_te(x, y)
+    x100, y100 = geometry.standardized_xy(poly.x, poly.y, n=100)
+    x_cp_spline: np.ndarray | None = None
+    y_cp_spline: np.ndarray | None = None
+    if not args.resample_only:
+        y_cp = geometry.control_y_from_selig_airfoil(poly.x, poly.y, n_cp=10)
+        x_cp_spline, y_cp_spline = geometry.airfoil_from_control_points(
+            y_cp, n_surface=160
+        )
+    plot_geometry_standardizer(
+        poly.x,
+        poly.y,
+        x100,
+        y100,
+        x_control_spline=x_cp_spline,
+        y_control_spline=y_cp_spline,
+        title=f"{name.strip()} — geometry: original vs 100-point standardizer"
+        + ("" if args.resample_only else " vs RL spline"),
+        save_path=args.out,
+    )
+
+
+def cmd_demo_env(args: argparse.Namespace) -> None:
+    model = AirfoilEfficiencyMLP().to(args.device)
+    model.eval()
+    env = DroneWingDesignEnv(model, device=args.device)
+    env.reset(seed=args.seed)
+    for _ in range(5):
+        a = env.action_space.sample()
+        _, r, _, _, info = env.step(a)
+        print(
+            f"reward={r:.4f} CL={info['CL']:.4f} CD={info['CD']:.6f} CL/CD={info['CL_CD']:.2f}"
+        )
+    print("(Untrained surrogate: values are not physical.)")
+
+
+def cmd_xfoil(args: argparse.Namespace) -> None:
+    path = geometry.selig_dat_path(args.airfoil)
+    _, x, y = geometry.read_selig_dat_file(path)
+    poly = geometry.reorder_to_te_top_le_bottom_te(x, y)
+    try:
+        cl, cd, _ = aerodynamics.run_xfoil_single_point(
+            poly.x,
+            poly.y,
+            airfoil_name=path.stem,
+            reynolds=args.re,
+            alpha_deg=args.alpha,
+            xfoil_exe=args.xfoil,
+            timeout_sec=args.timeout,
+        )
+        print(f"CL={cl:.4f} CD={cd:.6f} CL/CD={cl/(cd+1e-12):.2f}")
+    except (FileNotFoundError, subprocess.TimeoutExpired, RuntimeError) as e:
+        print(f"XFOIL run failed: {e}")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Drone wing optimization pipeline")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    v = sub.add_parser(
+        "visualize",
+        help="Plot original airfoil vs 100 cosine-LE standardized points (+ optional RL spline)",
+    )
+    v.add_argument(
+        "--airfoil",
+        default="ag35",
+        help="Basename without .dat (UIUC coord listing, e.g. ag35)",
+    )
+    v.add_argument("--out", default=None, help="Optional PNG path")
+    v.add_argument(
+        "--resample-only",
+        action="store_true",
+        help="Show only original + 100 standardized points (hide 10-handle spline)",
+    )
+    v.set_defaults(func=cmd_visualize)
+
+    d = sub.add_parser("demo-rl", help="Random steps on design env (smoke test)")
+    d.add_argument("--seed", type=int, default=0)
+    d.add_argument("--device", default="cpu")
+    d.set_defaults(func=cmd_demo_env)
+
+    x = sub.add_parser("xfoil", help="Validate with XFOIL (Re, alpha from flags)")
+    x.add_argument("--airfoil", default="ag35")
+    x.add_argument("--re", type=float, default=500_000.0)
+    x.add_argument("--alpha", type=float, default=5.0)
+    x.add_argument("--timeout", type=float, default=aerodynamics.XFOIL_TIMEOUT_SEC)
+    x.add_argument("--xfoil", default=None, help="Path to xfoil executable")
+    x.set_defaults(func=cmd_xfoil)
+
+    return p
+
+
+def main() -> None:
+    args = build_parser().parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
