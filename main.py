@@ -8,6 +8,7 @@ https://m-selig.ae.illinois.edu/ads/coord_database.html
 from __future__ import annotations
 
 import argparse
+import os
 import subprocess
 from pathlib import Path
 from typing import Any, Literal
@@ -19,7 +20,12 @@ from gymnasium import Env, spaces
 
 import aerodynamics
 import geometry
-from surrogate_model import AirfoilEfficiencyMLP, save_checkpoint
+from surrogate_model import AirfoilEfficiencyMLP, load_checkpoint, save_checkpoint
+
+
+def _effective_flight_regime(regime_cli: str | None) -> str:
+    raw = regime_cli or os.environ.get("WING_FLIGHT_REGIME") or "low_altitude"
+    return raw.strip().lower().replace("-", "_")
 
 
 def plot_geometry_standardizer(
@@ -217,7 +223,11 @@ def cmd_visualize(args: argparse.Namespace) -> None:
 
 
 def cmd_demo_env(args: argparse.Namespace) -> None:
-    model = AirfoilEfficiencyMLP().to(args.device)
+    if args.ckpt:
+        model = load_checkpoint(args.ckpt, map_location=args.device)
+    else:
+        model = AirfoilEfficiencyMLP()
+    model = model.to(args.device)
     model.eval()
     rs: RewardSource = "mock" if args.reward == "mock" else "surrogate"
     env = DroneWingDesignEnv(model, device=args.device, reward_source=rs)
@@ -230,7 +240,13 @@ def cmd_demo_env(args: argparse.Namespace) -> None:
             f"CD={info['CD']:.6f} CL/CD={info['CL_CD']:.2f}"
         )
     if rs == "surrogate":
-        print("(Surrogate mode: train the net on XFOIL or `train-mock` labels for sensible CL/CD.)")
+        if args.ckpt:
+            print(f"(Surrogate mode: loaded checkpoint {args.ckpt!r}.)")
+        else:
+            print(
+                "(Surrogate mode: random weights—use `train-surrogate` or `train-mock`, "
+                "or pass --ckpt.)"
+            )
     else:
         print("(Mock mode: toy CL/CD from geometry—no XFOIL required.)")
 
@@ -281,6 +297,160 @@ def cmd_build_y100(args: argparse.Namespace) -> None:
     print(f"Wrote y100 shape {y.shape} ({len(nms)} airfoils) -> {outp}")
 
 
+def cmd_label_data(args: argparse.Namespace) -> None:
+    """
+    For each Selig ``.dat`` under ``--data-dir``, compute ``y100`` (same rule as
+    ``build-y100``) and CL/CD with ``--label-source mock`` or ``xfoil`` (one Re, α).
+    """
+    import uiuc_dataset as ud
+
+    try:
+        regime = _effective_flight_regime(getattr(args, "regime", None))
+        re_use, mach_use, rp = aerodynamics.resolve_re_mach(regime, args.re, args.mach)
+    except ValueError as e:
+        raise SystemExit(str(e)) from e
+    print(
+        f"Flight regime: {regime}  Re={re_use:g}  Mach={mach_use:g}  ({rp.note})"
+    )
+
+    data_dir = Path(args.data_dir).resolve() if args.data_dir else Path(__file__).resolve().parent / "data"
+    paths = sorted(data_dir.glob("*.dat"))
+    if args.max_files is not None:
+        paths = paths[: int(args.max_files)]
+    ys: list[np.ndarray] = []
+    nms: list[str] = []
+    labs: list[tuple[float, float]] = []
+    failed: list[str] = []
+
+    for p in paths:
+        try:
+            label, x, y = geometry.read_selig_dat_file(p)
+            poly = geometry.reorder_to_te_top_le_bottom_te(x, y)
+            y100 = geometry.standardized_y_input(x, y, n=100)
+            if y100.shape != (100,) or not np.isfinite(y100).all():
+                failed.append(f"{p.name}: bad y100")
+                continue
+            if args.label_source == "mock":
+                cl, cd = aerodynamics.mock_cl_cd_from_y100(y100)
+            else:
+                cl, cd, _ = aerodynamics.run_xfoil_single_point(
+                    poly.x,
+                    poly.y,
+                    airfoil_name=p.stem,
+                    reynolds=re_use,
+                    alpha_deg=args.alpha,
+                    mach=mach_use,
+                    xfoil_exe=args.xfoil,
+                    timeout_sec=args.timeout,
+                )
+            ys.append(y100.astype(np.float32))
+            nms.append(label.strip() or p.stem)
+            labs.append((float(cl), float(cd)))
+        except (FileNotFoundError, subprocess.TimeoutExpired, RuntimeError, OSError, ValueError) as e:
+            failed.append(f"{p.name}: {e}")
+
+    if not ys:
+        print("No labeled rows; check --data-dir and failures below.")
+        for f in failed[:40]:
+            print(" ", f)
+        return
+
+    y_stack = np.stack(ys, axis=0)
+    cl_cd = np.asarray(labs, dtype=np.float64)
+    outp = Path(args.out).resolve()
+    ud.save_labeled_y100_npz(
+        outp,
+        y_stack,
+        nms,
+        cl_cd,
+        flight_regime=regime,
+        reynolds=re_use,
+        mach=mach_use,
+    )
+    print(f"Labeled {len(nms)} airfoils -> {outp}  ({len(failed)} skipped/failed)")
+    for f in failed[:40]:
+        print(" ", f)
+    if len(failed) > 40:
+        print(f"  ... and {len(failed) - 40} more failures")
+
+
+def cmd_train_surrogate(args: argparse.Namespace) -> None:
+    """Supervised MSE training on ``label-data`` output (y100 + cl_cd)."""
+    import torch.nn.functional as F
+    import torch.optim as optim
+
+    data_path = Path(args.data).resolve()
+    blob = np.load(data_path, allow_pickle=True)
+    y = np.asarray(blob["y100"], dtype=np.float32)
+    tgt = np.asarray(blob["cl_cd"], dtype=np.float32)
+    if y.ndim != 2 or y.shape[1] != 100:
+        raise SystemExit(f"Expected y100 (N,100), got {y.shape}")
+    if tgt.shape != (y.shape[0], 2):
+        raise SystemExit(f"Expected cl_cd (N,2), got {tgt.shape}")
+    if "flight_regime" in blob.files:
+        rg = np.asarray(blob["flight_regime"])
+        re_m = float(blob["reynolds"]) if "reynolds" in blob.files else None
+        ma_m = float(blob["mach"]) if "mach" in blob.files else None
+        rgs = str(rg.item()) if rg.ndim == 0 else str(rg.ravel()[0])
+        print(f"Dataset flight regime: {rgs}  Re={re_m}  Mach={ma_m}")
+    n = y.shape[0]
+    rng = np.random.default_rng(args.seed)
+    perm = rng.permutation(n)
+    val_n = int(round(n * float(args.val_frac)))
+    if n >= 5 and val_n < 1:
+        val_n = 1
+    if val_n >= n:
+        val_n = max(1, n // 5)
+    val_idx = perm[:val_n]
+    train_idx = perm[val_n:]
+    if train_idx.size == 0:
+        train_idx, val_idx = perm, perm[:0]
+
+    x_tr = torch.from_numpy(y[train_idx]).to(args.device)
+    t_tr = torch.from_numpy(tgt[train_idx]).to(args.device)
+    x_va = torch.from_numpy(y[val_idx]).to(args.device) if val_idx.size else None
+    t_va = torch.from_numpy(tgt[val_idx]).to(args.device) if val_idx.size else None
+
+    model = AirfoilEfficiencyMLP().to(args.device)
+    model.train()
+    opt = optim.Adam(model.parameters(), lr=args.lr)
+    w_cd = float(args.cd_weight)
+
+    for epoch in range(int(args.epochs)):
+        model.train()
+        losses: list[float] = []
+        order = rng.permutation(train_idx.size)
+        for start in range(0, order.size, int(args.batch)):
+            idx = order[start : start + int(args.batch)]
+            xb = x_tr[idx]
+            tb = t_tr[idx]
+            pred = model(xb)
+            loss = F.mse_loss(pred[:, 0], tb[:, 0]) + w_cd * F.mse_loss(pred[:, 1], tb[:, 1])
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+            losses.append(float(loss.detach().cpu()))
+        msg = f"epoch {epoch + 1}/{args.epochs}  train_mse={np.mean(losses):.6f}"
+        if x_va is not None and x_va.shape[0] > 0:
+            model.eval()
+            with torch.no_grad():
+                pv = model(x_va)
+                vloss = float(
+                    (
+                        F.mse_loss(pv[:, 0], t_va[:, 0])
+                        + w_cd * F.mse_loss(pv[:, 1], t_va[:, 1])
+                    ).cpu()
+                )
+            msg += f"  val_mse={vloss:.6f}"
+            model.train()
+        if (epoch + 1) % max(1, int(args.epochs) // 5) == 0 or epoch == 0:
+            print(msg)
+
+    outp = Path(args.out).resolve()
+    save_checkpoint(model, outp)
+    print(f"Saved surrogate checkpoint to {outp}")
+
+
 def cmd_fetch_uiuc(args: argparse.Namespace) -> None:
     """Download many Selig .dat files from the UIUC coord folder; optional y100 .npz."""
     import uiuc_dataset as ud
@@ -322,12 +492,21 @@ def cmd_xfoil(args: argparse.Namespace) -> None:
     _, x, y = geometry.read_selig_dat_file(path)
     poly = geometry.reorder_to_te_top_le_bottom_te(x, y)
     try:
+        regime = _effective_flight_regime(getattr(args, "regime", None))
+        re_use, mach_use, rp = aerodynamics.resolve_re_mach(regime, args.re, args.mach)
+    except ValueError as e:
+        raise SystemExit(str(e)) from e
+    print(
+        f"Flight regime: {regime}  Re={re_use:g}  Mach={mach_use:g}  ({rp.note})"
+    )
+    try:
         cl, cd, _ = aerodynamics.run_xfoil_single_point(
             poly.x,
             poly.y,
             airfoil_name=path.stem,
-            reynolds=args.re,
+            reynolds=re_use,
             alpha_deg=args.alpha,
+            mach=mach_use,
             xfoil_exe=args.xfoil,
             timeout_sec=args.timeout,
         )
@@ -365,6 +544,11 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("mock", "surrogate"),
         default="mock",
         help="mock = toy CL/CD without XFOIL; surrogate = neural net on y100",
+    )
+    d.add_argument(
+        "--ckpt",
+        default=None,
+        help="Path to surrogate .pt (with --reward surrogate); from train-surrogate / train-mock",
     )
     d.set_defaults(func=cmd_demo_env)
 
@@ -405,7 +589,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Cap number of downloads (default: no cap)",
     )
-    f.add_argument("--delay", type=float, default=0.15, help="Seconds between HTTP requests")
+    f.add_argument(
+        "--delay",
+        type=float,
+        default=0.15,
+        help="Seconds between UIUC coord downloads (be polite; try 0.2+ if bulk-fetching)",
+    )
     f.add_argument(
         "--timeout",
         type=float,
@@ -451,11 +640,109 @@ def build_parser() -> argparse.ArgumentParser:
     )
     b.set_defaults(func=cmd_build_y100)
 
+    lab = sub.add_parser(
+        "label-data",
+        help="Build y100 + CL/CD labels from data/*.dat (mock or XFOIL; no HTTP)",
+    )
+    lab.add_argument(
+        "--data-dir",
+        default=None,
+        help="Folder of Selig .dat files (default: project data/)",
+    )
+    lab.add_argument(
+        "--max-files",
+        type=int,
+        default=None,
+        help="Only first N files after sort (for dry runs)",
+    )
+    lab.add_argument(
+        "--label-source",
+        choices=("mock", "xfoil"),
+        default="mock",
+        help="mock = fast toy labels; xfoil = one viscous point per airfoil",
+    )
+    lab.add_argument(
+        "--regime",
+        default=None,
+        metavar="NAME",
+        help=(
+            "Preset Re/Mach: default | low_altitude (denser low-alt air). "
+            "Default: env WING_FLIGHT_REGIME or low_altitude. Override with --re/--mach."
+        ),
+    )
+    lab.add_argument(
+        "--re",
+        type=float,
+        default=None,
+        help="Reynolds number (section); default comes from --regime",
+    )
+    lab.add_argument(
+        "--mach",
+        type=float,
+        default=None,
+        help="Freestream Mach for XFOIL; default comes from --regime",
+    )
+    lab.add_argument("--alpha", type=float, default=5.0)
+    lab.add_argument("--timeout", type=float, default=45.0, help="Per-airfoil XFOIL timeout (seconds)")
+    lab.add_argument("--xfoil", default=None, help="Path to xfoil executable")
+    lab.add_argument(
+        "--out",
+        default="datasets/uiuc_labeled.npz",
+        help="Output .npz (y100, names, cl_cd)",
+    )
+    lab.set_defaults(func=cmd_label_data)
+
+    tr = sub.add_parser(
+        "train-surrogate",
+        help="Train MLP from label-data .npz (supervised CL/CD)",
+    )
+    tr.add_argument("--data", required=True, help="labeled .npz from label-data")
+    tr.add_argument("--device", default="cpu")
+    tr.add_argument("--epochs", type=int, default=100)
+    tr.add_argument("--batch", type=int, default=64)
+    tr.add_argument("--lr", type=float, default=1e-3)
+    tr.add_argument(
+        "--cd-weight",
+        type=float,
+        default=80.0,
+        help="MSE weight on CD vs CL (CD is smaller in magnitude)",
+    )
+    tr.add_argument("--val-frac", type=float, default=0.1, dest="val_frac")
+    tr.add_argument("--seed", type=int, default=0)
+    tr.add_argument(
+        "--out",
+        default="checkpoints/uiuc_surrogate.pt",
+        help="Output checkpoint path",
+    )
+    tr.set_defaults(func=cmd_train_surrogate)
+
     x = sub.add_parser("xfoil", help="Validate with XFOIL (Re, alpha from flags)")
     x.add_argument("--airfoil", default="ag35")
-    x.add_argument("--re", type=float, default=500_000.0)
+    x.add_argument(
+        "--regime",
+        default=None,
+        metavar="NAME",
+        help="Preset Re/Mach: default | low_altitude. Env WING_FLIGHT_REGIME overrides default.",
+    )
+    x.add_argument(
+        "--re",
+        type=float,
+        default=None,
+        help="Reynolds number; default from --regime (see aerodynamics.FLIGHT_REGIMES)",
+    )
+    x.add_argument(
+        "--mach",
+        type=float,
+        default=None,
+        help="Mach number; default from --regime",
+    )
     x.add_argument("--alpha", type=float, default=5.0)
-    x.add_argument("--timeout", type=float, default=aerodynamics.XFOIL_TIMEOUT_SEC)
+    x.add_argument(
+        "--timeout",
+        type=float,
+        default=45.0,
+        help="Subprocess timeout (s); viscous runs at higher Re may need more time",
+    )
     x.add_argument("--xfoil", default=None, help="Path to xfoil executable")
     x.set_defaults(func=cmd_xfoil)
 

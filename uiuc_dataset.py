@@ -134,3 +134,37 @@ def save_y100_npz(
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(out_path, y100=y, names=np.array(names, dtype=object))
+
+
+def save_labeled_y100_npz(
+    out_path: str | Path,
+    y: np.ndarray,
+    names: Sequence[str],
+    cl_cd: np.ndarray,
+    *,
+    flight_regime: str | None = None,
+    reynolds: float | None = None,
+    mach: float | None = None,
+) -> None:
+    """Write ``y100`` (N,100), ``names`` (N,), and ``cl_cd`` (N,2) as [CL, CD].
+
+    Optional scalars ``flight_regime``, ``reynolds``, ``mach`` document the XFOIL
+    section conditions used for labels (when ``label-source xfoil``).
+    """
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    cc = np.asarray(cl_cd, dtype=np.float64)
+    if cc.ndim != 2 or cc.shape[1] != 2:
+        raise ValueError("cl_cd must have shape (N, 2)")
+    payload: dict[str, np.ndarray] = {
+        "y100": np.asarray(y, dtype=np.float32),
+        "names": np.array(list(names), dtype=object),
+        "cl_cd": cc,
+    }
+    if flight_regime is not None:
+        payload["flight_regime"] = np.array(flight_regime, dtype=object)
+    if reynolds is not None:
+        payload["reynolds"] = np.array(float(reynolds), dtype=np.float64)
+    if mach is not None:
+        payload["mach"] = np.array(float(mach), dtype=np.float64)
+    np.savez_compressed(out_path, **payload)

@@ -12,6 +12,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Tuple
 
@@ -21,12 +22,76 @@ import geometry
 
 XFOIL_TIMEOUT_SEC = 5.0
 
+
+@dataclass(frozen=True)
+class FlightRegimeParams:
+    """Section conditions for XFOIL / surrogate labels (match to your chord and speed)."""
+
+    reynolds: float
+    mach: float
+    note: str
+
+
+# ``low_altitude``: denser air near the ground vs ISA cruise altitude → higher Re for the
+# same chord and true airspeed; low subsonic Mach. Numbers are a reasonable starting point
+# for small UAS / model-scale sections—always set ``--re`` / ``--mach`` from your actual
+# chord, speed, and altitude when you have them.
+FLIGHT_REGIMES: dict[str, FlightRegimeParams] = {
+    "default": FlightRegimeParams(
+        reynolds=500_000.0,
+        mach=0.0,
+        note="Legacy reference (often used in UIUC-style examples).",
+    ),
+    "low_altitude": FlightRegimeParams(
+        reynolds=1.2e6,
+        mach=0.05,
+        note="Low-altitude / sea-level density bias; override --re from ρ V c / μ.",
+    ),
+}
+
+
+def flight_regime_params(regime: str) -> FlightRegimeParams:
+    key = regime.strip().lower().replace("-", "_")
+    try:
+        return FLIGHT_REGIMES[key]
+    except KeyError as e:
+        choices = ", ".join(sorted(FLIGHT_REGIMES))
+        raise ValueError(f"Unknown flight regime {regime!r}; use one of: {choices}") from e
+
+
+def resolve_re_mach(
+    regime: str,
+    reynolds: float | None,
+    mach: float | None,
+) -> tuple[float, float, FlightRegimeParams]:
+    """Apply ``--re`` / ``--mach`` overrides on top of a named regime."""
+    rp = flight_regime_params(regime)
+    re = float(rp.reynolds if reynolds is None else reynolds)
+    ma = float(rp.mach if mach is None else mach)
+    return re, ma, rp
+
+_PROJECT_DIR = Path(__file__).resolve().parent
+_BUNDLED_XFOIL = _PROJECT_DIR / "tools" / "xfoil"
+
 _RE_CL = re.compile(r"CL\s*=\s*([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)", re.IGNORECASE)
 _RE_CD = re.compile(r"CD\s*=\s*([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)", re.IGNORECASE)
+# Viscous polar line: CD = ... => CDf = ... CDp = ...
+_RE_CD_DECOMP = re.compile(
+    r"CD\s*=\s*([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)\s*=>\s*"
+    r"CDf\s*=\s*([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)\s+"
+    r"CDp\s*=\s*([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)",
+    re.IGNORECASE,
+)
 
 
 def default_xfoil_executable() -> str:
-    return os.environ.get("XFOIL_PATH", "xfoil.exe" if os.name == "nt" else "xfoil")
+    if p := os.environ.get("XFOIL_PATH"):
+        return p
+    name = "xfoil.exe" if os.name == "nt" else "xfoil"
+    bundled = _BUNDLED_XFOIL / name
+    if bundled.is_file():
+        return str(bundled)
+    return name
 
 
 def resolve_xfoil_executable(xfoil_exe: str | None) -> str:
@@ -48,6 +113,7 @@ def run_xfoil_single_point(
     airfoil_name: str = "airfoil",
     reynolds: float = 500_000.0,
     alpha_deg: float = 5.0,
+    mach: float = 0.0,
     xfoil_exe: str | None = None,
     timeout_sec: float = XFOIL_TIMEOUT_SEC,
 ) -> Tuple[float, float, str]:
@@ -83,7 +149,7 @@ def run_xfoil_single_point(
             "PANE\n"
             "OPER\n"
             f"VISC {reynolds:g}\n"
-            "MACH 0.0\n"
+            f"MACH {mach:g}\n"
             "ITER 150\n"
             f"ALFA {alpha_deg:g}\n"
             "\n"
@@ -105,21 +171,37 @@ def run_xfoil_single_point(
             f"XFOIL exited with code {proc.returncode} and no CL parsed. Output tail:\n{out[-2000:]}"
         )
 
+    # Use last polar lines so we pick the final iteration, not early echoes.
     m_cl = None
-    m_cd = None
+    m_cd_plain = None
+    m_cd_decomp = None
     for line in out.splitlines():
-        if m_cl is None:
+        if _RE_CL.search(line):
             m_cl = _RE_CL.search(line)
-        if m_cd is None:
-            m_cd = _RE_CD.search(line)
-        if m_cl is not None and m_cd is not None:
-            break
-    if m_cl is None or m_cd is None:
+        if _RE_CD_DECOMP.search(line):
+            m_cd_decomp = _RE_CD_DECOMP.search(line)
+        elif _RE_CD.search(line) and "=>" not in line:
+            m_cd_plain = _RE_CD.search(line)
+    if m_cl is None:
         raise RuntimeError(
-            "Could not parse CL/CD from XFOIL output. "
+            "Could not parse CL from XFOIL output. "
             "Ensure XFOIL is installed and the airfoil is valid.\n" + out[-3000:]
         )
-    return float(m_cl.group(1)), float(m_cd.group(1)), out
+    cl = float(m_cl.group(1))
+    if m_cd_decomp is not None:
+        cdf = float(m_cd_decomp.group(2))
+        cdp = float(m_cd_decomp.group(3))
+        # XFOIL can print near-zero total CD when CDp is strongly negative (e.g. poor
+        # convergence). CDf + max(CDp, 0) is a stable effective profile drag for ranking.
+        cd = cdf + max(cdp, 0.0)
+    elif m_cd_plain is not None:
+        cd = float(m_cd_plain.group(1))
+    else:
+        raise RuntimeError(
+            "Could not parse CD from XFOIL output. "
+            "Ensure XFOIL is installed and the airfoil is valid.\n" + out[-3000:]
+        )
+    return cl, cd, out
 
 
 def mock_cl_cd_from_y100(y100: np.ndarray) -> Tuple[float, float]:

@@ -7,3 +7,5 @@ __pycache__/
 .ruff_cache/
 .DS_Store
 .env
+# Optional local XFOIL bundle (copy from your install; binaries not in git)
+tools/xfoil/*.exe
